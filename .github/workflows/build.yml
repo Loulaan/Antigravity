@@ -1,0 +1,112 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - name: Check out this fork
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+
+      - name: Run tests
+        run: cargo test --locked
+
+      - name: Build release
+        run: cargo build --release --locked
+
+      - name: Smoke test patch, status and restore
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = Resolve-Path 'target/release/antigravity-patch.exe'
+          $fixture = Join-Path $env:RUNNER_TEMP 'antigravity-patch-smoke'
+          $bin = Join-Path $fixture 'resources/bin'
+          New-Item -ItemType Directory -Force -Path $bin | Out-Null
+          $target = Join-Path $bin 'language_server.exe'
+          $original = [Text.Encoding]::ASCII.GetBytes('prefix-ineligible-ineligible_tiers-suffix')
+          [IO.File]::WriteAllBytes($target, $original)
+          & $exe patch $fixture
+          if ($LASTEXITCODE -ne 0) { throw 'patch failed' }
+          & $exe status $fixture
+          if ($LASTEXITCODE -ne 0) { throw 'status failed' }
+          & $exe restore $fixture
+          if ($LASTEXITCODE -ne 0) { throw 'restore failed' }
+          $restored = [IO.File]::ReadAllBytes($target)
+          if (-not [Linq.Enumerable]::SequenceEqual($original, $restored)) {
+            throw 'restore is not byte-exact'
+          }
+          Remove-Item -Recurse -Force $fixture
+
+      - name: Scan with Microsoft Defender
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = Resolve-Path 'target/release/antigravity-patch.exe'
+          Start-MpScan -ScanType CustomScan -ScanPath $exe
+          Get-MpComputerStatus |
+            Select-Object AntivirusEnabled, RealTimeProtectionEnabled, AntivirusSignatureVersion |
+            Format-List
+
+      - name: Package and hash
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item 'target/release/antigravity-patch.exe' 'dist/antigravity-patch.exe'
+          Copy-Item 'LICENSE' 'dist/LICENSE'
+          $hash = (Get-FileHash 'dist/antigravity-patch.exe' -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  antigravity-patch.exe" | Set-Content 'dist/SHA256SUMS.txt' -Encoding ascii
+          Write-Host "SHA-256: $hash"
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: antigravity-patch-windows-x64
+          path: dist/
+          if-no-files-found: error
+
+      - name: Scan with VirusTotal engines
+        if: env.VIRUSTOTAL_API_KEY != ''
+        shell: pwsh
+        env:
+          VIRUSTOTAL_API_KEY: ${{ secrets.VIRUSTOTAL_API_KEY }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $headers = @{ 'x-apikey' = $env:VIRUSTOTAL_API_KEY }
+          $exe = Get-Item 'dist/antigravity-patch.exe'
+          $upload = Invoke-RestMethod -Method Post `
+            -Uri 'https://www.virustotal.com/api/v3/files' `
+            -Headers $headers -Form @{ file = $exe }
+          $analysisId = $upload.data.id
+          $analysis = $null
+          for ($attempt = 0; $attempt -lt 30; $attempt++) {
+            Start-Sleep -Seconds 20
+            $analysis = Invoke-RestMethod -Method Get `
+              -Uri "https://www.virustotal.com/api/v3/analyses/$analysisId" `
+              -Headers $headers
+            if ($analysis.data.attributes.status -eq 'completed') { break }
+          }
+          if ($analysis.data.attributes.status -ne 'completed') {
+            throw 'VirusTotal analysis did not complete within 10 minutes'
+          }
+          $analysis.data.attributes.stats | Format-List
+          $sha256 = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          Write-Host "VirusTotal report: https://www.virustotal.com/gui/file/$sha256"
+
+      - name: Publish tagged release
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "$env:GITHUB_REF_NAME" `
+            dist/antigravity-patch.exe dist/LICENSE dist/SHA256SUMS.txt `
+            --repo "$env:GITHUB_REPOSITORY" --generate-notes
